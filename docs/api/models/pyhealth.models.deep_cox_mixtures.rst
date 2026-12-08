@@ -95,7 +95,7 @@ validation patients. The estimators and calibration bin conventions are
 documented in the script; results are a partial reproduction of the paper.
 
 Local interpolation ablation (five folds, seed 0)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A run on 9,105 SUPPORT2 patients and 44 features used K=3, hidden widths
 (100, 100), batch size 128, Adam at 1e-3, up to 50 epochs and validation-NLL
