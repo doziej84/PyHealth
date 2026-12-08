@@ -79,6 +79,27 @@ training subgroup's maximum and reports exclusions. Unlike the earlier
 example, censoring estimation excludes validation; original training outcomes
 are used to match the unchanged test censoring regime in extra-censoring runs.
 Historical result tables were removed because that correction changes scores.
+
+Existing-task protocol comparison
+---------------------------------
+Add ``--compare-protocols`` to reuse the existing 27-feature
+``SurvivalTimeToEventSupport2`` task alongside the 44-feature DCM task. Match
+original numeric patient IDs and reuse identical train/validation/test patients
+for both tasks and interpolation options. Each task retains its existing
+covariates, category encoding and missingness policy. Imputation and scaling
+are fit on training patients only. This compares the combined input protocols;
+it does not isolate feature count or reproduce the DeepSurv model or paper.
+Equal seeds do not imply equal initial weights across different input widths.
+
+Use ``--full-cohort-sensitivity`` to additionally run the 44-feature task on
+all its patients, reported as a separate cohort. For example::
+
+    python -m examples.support2_survival_deep_cox_mixtures --root data/support2 \
+        --components 3 --baseline-interpolation linear pchip \
+        --compare-protocols --full-cohort-sensitivity
+
+All output rows identify protocol, cohort and seed. Summaries keep these
+settings and the cohort fingerprint separate; patient identifiers are not saved.
 """
 
 import argparse
@@ -108,33 +129,137 @@ SUMMARY_KEYS = (
 )
 
 
-def load_support2(root: str, cache_dir: str | None = None) -> dict[str, np.ndarray]:
-    """Load SUPPORT2 through PyHealth's dataset and the DCM-protocol task.
+def load_support2(
+    root: str, cache_dir: str | None = None, protocol: str = "dcm"
+) -> dict[str, np.ndarray]:
+    """Load SUPPORT2 through its existing dataset and selected survival task.
 
     Args:
         root: Folder containing ``support2.csv``.
         cache_dir: Controlled local storage for processed task data.
+        protocol: ``"dcm"`` for the existing 44-feature task, or ``"deepsurv"``
+            for the existing 27-feature complete-case task. Both retain days
+            without a time offset and leave preprocessing to each train fold.
 
     Returns:
         Raw features (NaN where missing), durations, events, race and the
-        paper's outer fold of every patient, in ``sno`` order.
+        paper's outer fold and original numeric patient IDs, in ``sno`` order.
+        IDs remain in memory. For the 27-feature task, race metadata is decoded
+        from its declared one-hot columns solely for subgroup evaluation.
     """
     from pyhealth.datasets import Support2Dataset
-    from pyhealth.tasks import SurvivalTimeToEventSupport2DCM
+    from pyhealth.tasks import (
+        SurvivalTimeToEventSupport2,
+        SurvivalTimeToEventSupport2DCM,
+    )
+    from pyhealth.tasks.survival_time_to_event import (
+        SUPPORT2_CATEGORIES,
+        SUPPORT2_FEATURES,
+    )
+
+    tasks = {
+        "dcm": SurvivalTimeToEventSupport2DCM,
+        "deepsurv": SurvivalTimeToEventSupport2,
+    }
+    if protocol not in tasks:
+        raise ValueError("protocol must be 'dcm' or 'deepsurv'")
 
     dataset = Support2Dataset(root=root, tables=["support2"], cache_dir=cache_dir)
-    samples = dataset.set_task(SurvivalTimeToEventSupport2DCM(), num_workers=1)
+    samples = dataset.set_task(tasks[protocol](), num_workers=1)
     rows = sorted(
         (samples[i] for i in range(len(samples))), key=lambda s: int(s["patient_id"])
     )
     sno = np.array([int(s["patient_id"]) for s in rows])
+    features = torch.stack([s["features"] for s in rows]).double().numpy()
+    if protocol == "dcm":
+        race = np.array([s["race"] for s in rows])
+    else:
+        levels = dict(SUPPORT2_CATEGORIES)["race"]
+        race = np.full(len(rows), levels[0], dtype="<U16")
+        for level in levels[1:]:
+            race[features[:, SUPPORT2_FEATURES.index(f"race={level}")] == 1] = level
     return {
-        "x": torch.stack([s["features"] for s in rows]).double().numpy(),
+        "x": features,
         "t": torch.cat([s["duration"] for s in rows]).double().numpy(),
         "e": torch.cat([s["event"] for s in rows]).double().numpy(),
-        "race": np.array([s["race"] for s in rows]),
+        "race": race,
         "folds": (sno - 1) % 5,
+        "patient_ids": sno,
     }
+
+
+def prepare_protocol_comparison(
+    dcm_data: dict[str, np.ndarray],
+    deepsurv_data: dict[str, np.ndarray],
+    include_full: bool = False,
+) -> list[tuple[str, str, dict[str, np.ndarray]]]:
+    """Align existing protocol outputs on identical source patients.
+
+    Args:
+        dcm_data: The 44-feature task's arrays, with original patient_ids.
+        deepsurv_data: The 27-feature task's arrays, with original patient_ids.
+        include_full: Also return the unfiltered DCM cohort as a separately
+            labeled sensitivity analysis. Its patients and splits differ.
+
+    Returns:
+        ``(protocol, cohort, arrays)`` experiments, with both matched arrays
+        sorted by numeric ID. Matching changes cohort membership, not feature
+        encoding. Source-ID folds and labels must agree exactly. No patient
+        identifiers are written to output artifacts.
+
+    Raises:
+        ValueError: For duplicate IDs, empty intersection, inconsistent row
+            counts, labels, race or source-ID fold assignments.
+    """
+    for data in (dcm_data, deepsurv_data):
+        ids = np.asarray(data["patient_ids"])
+        if ids.ndim != 1 or any(len(value) != len(ids) for value in data.values()):
+            raise ValueError("protocol arrays must have aligned patient rows")
+        if len(np.unique(ids)) != len(ids):
+            raise ValueError("duplicate patient IDs in protocol data")
+        if not np.issubdtype(ids.dtype, np.integer) or (ids < 1).any():
+            raise ValueError("patient IDs must be positive source integers")
+        if not np.array_equal(data["folds"], (ids - 1) % 5):
+            raise ValueError("folds must retain the source-ID fold assignment")
+    shared, dcm_index, deepsurv_index = np.intersect1d(
+        dcm_data["patient_ids"], deepsurv_data["patient_ids"], return_indices=True
+    )
+    if not len(shared):
+        raise ValueError("protocols have no shared patients")
+    dcm = {key: value[dcm_index] for key, value in dcm_data.items()}
+    deepsurv = {key: value[deepsurv_index] for key, value in deepsurv_data.items()}
+    for key in ("t", "e", "race", "folds"):
+        if not np.array_equal(dcm[key], deepsurv[key]):
+            raise ValueError(f"matched protocols disagree on {key}")
+    experiments = [("dcm", "matched", dcm), ("deepsurv", "matched", deepsurv)]
+    if include_full:
+        order = np.argsort(dcm_data["patient_ids"])
+        experiments.append(
+            ("dcm", "full", {key: value[order] for key, value in dcm_data.items()})
+        )
+    return experiments
+
+
+def _patient_hash(patient_ids: np.ndarray) -> str:
+    """Fingerprint a patient set without exporting its identifiers."""
+    ids = np.sort(np.asarray(patient_ids, dtype=np.int64)).astype("<i8")
+    return hashlib.sha256(ids.tobytes()).hexdigest()
+
+
+def _split_masks(folds: np.ndarray, count: int) -> dict[int, dict[str, np.ndarray]]:
+    """Construct fixed outer folds and 15% inner validation masks once."""
+    splits = {}
+    for f in range(count):
+        outer = np.flatnonzero(folds != f)
+        rng = np.random.default_rng(10_000 + f)
+        val = np.zeros(len(folds), bool)
+        val[rng.choice(outer, size=int(0.15 * len(outer)), replace=False)] = True
+        splits[f] = {
+            "train": (folds != f) & ~val,
+            "validation": val,
+            "test": folds == f,
+        }
+    return splits
 
 
 def synthetic(n: int = 3000, seed: int = 0) -> dict[str, np.ndarray]:
@@ -162,6 +287,7 @@ def synthetic(n: int = 3000, seed: int = 0) -> dict[str, np.ndarray]:
         "e": (t_event <= t_cens).astype(float),
         "race": np.where(x[:, 2] > 1, "other", "white"),
         "folds": np.arange(n) % 5,
+        "patient_ids": np.arange(1, n + 1),
     }
 
 
@@ -353,6 +479,8 @@ def summarize_folds(records: list[dict], expected_folds: list[int]) -> list[dict
     Args:
         records: Long-form fold metrics with SUMMARY_KEYS, fold and value.
             None, NaN and infinity count as invalid, never as zero.
+            Protocol, cohort and seed are also grouping keys when present;
+            legacy records without those fields retain their original grouping.
         expected_folds: Requested fold IDs; absent records count as missing.
 
     Returns:
@@ -368,9 +496,17 @@ def summarize_folds(records: list[dict], expected_folds: list[int]) -> list[dict
     expected = set(expected_folds)
     if not expected or len(expected) != len(expected_folds):
         raise ValueError("expected_folds must be nonempty and unique")
+    keys = (
+        tuple(
+            key
+            for key in ("protocol", "cohort", "seed", "cohort_sha256")
+            if any(key in record for record in records)
+        )
+        + SUMMARY_KEYS
+    )
     grouped: dict[tuple, dict[int, Any]] = {}
     for record in records:
-        key = tuple(record[name] for name in SUMMARY_KEYS)
+        key = tuple(record.get(name) for name in keys)
         folds = grouped.setdefault(key, {})
         fold = record["fold"]
         if fold not in expected or fold in folds:
@@ -384,7 +520,7 @@ def summarize_folds(records: list[dict], expected_folds: list[int]) -> list[dict
         std = float(values.std(ddof=1)) if n >= 2 else None
         summary.append(
             {
-                **dict(zip(SUMMARY_KEYS, key)),
+                **dict(zip(keys, key)),
                 "n_folds": n,
                 "n_total_folds": len(expected),
                 "n_invalid_folds": len(folds) - n,
@@ -405,6 +541,7 @@ def cross_validate(
     censoring_points: float,
     baseline_interpolation: str = "linear",
     training_folds: dict[int, dict] | None = None,
+    splits: dict[int, dict[str, np.ndarray]] | None = None,
 ) -> np.ndarray:
     """Out-of-fold survival predictions of one configuration.
 
@@ -417,20 +554,27 @@ def cross_validate(
         baseline_interpolation: Cumulative hazard interpolation to train.
         training_folds: Optional dictionary filled with training masks and
             aggregate diagnostics. Masks stay in memory and are not exported.
+        splits: Optional precomputed train/validation/test masks. The matched
+            comparison constructs these once and reuses them for both tasks.
 
     Returns:
         Survival at ``HORIZONS`` for every patient, shape ``(n, 3)``.
     """
     n = len(data["t"])
     surv = np.full((n, len(HORIZONS)), np.nan)
+    if splits is None:
+        splits = _split_masks(data["folds"], args.folds)
     for f in range(args.folds):
         start = time.perf_counter()
-        outer = np.flatnonzero(data["folds"] != f)
-        rng = np.random.default_rng(10_000 + f)
-        val = np.zeros(n, bool)
-        val[rng.choice(outer, size=int(0.15 * len(outer)), replace=False)] = True
-        train = (data["folds"] != f) & ~val
-        test = data["folds"] == f
+        train, val, test = (splits[f][name] for name in ("train", "validation", "test"))
+        if (
+            any(mask.shape != (n,) or mask.dtype != bool for mask in (train, val, test))
+            or not np.all(train.astype(int) + val + test == 1)
+            or not np.array_equal(test, data["folds"] == f)
+        ):
+            raise ValueError(
+                "fold masks must partition the cohort without test leakage"
+            )
         x = standardize(data["x"], train)
         t_tr, e_tr = extra_censoring(
             data["t"][train],
@@ -484,6 +628,14 @@ def cross_validate(
                         ("test", test),
                     )
                 },
+                "patient_split_sha256": {
+                    name: _patient_hash(data.get("patient_ids", np.arange(n))[mask])
+                    for name, mask in (
+                        ("train", train),
+                        ("validation", val),
+                        ("test", test),
+                    )
+                },
                 "event_component_pairs": int(observed.sum()),
                 "floored_event_component_pairs": int(floored.sum()),
             }
@@ -496,6 +648,16 @@ def main() -> None:
     parser.add_argument("--root", help="folder with support2.csv")
     parser.add_argument("--cache-dir", help="local storage for processed SUPPORT2 data")
     parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument(
+        "--compare-protocols",
+        action="store_true",
+        help="compare existing 27/44-feature tasks on matched source patients",
+    )
+    parser.add_argument(
+        "--full-cohort-sensitivity",
+        action="store_true",
+        help="also score the 44-feature full cohort separately (requires --compare-protocols)",
+    )
     parser.add_argument("--components", default="1,2,3,6")
     parser.add_argument("--hidden", default="100,100")
     parser.add_argument(
@@ -529,61 +691,34 @@ def main() -> None:
         parser.error("--threads must be positive")
     if len(set(args.baseline_interpolation)) != len(args.baseline_interpolation):
         parser.error("interpolation options must be unique")
+    if args.compare_protocols and args.synthetic:
+        parser.error("--compare-protocols requires real SUPPORT2 task data")
+    if args.full_cohort_sensitivity and not args.compare_protocols:
+        parser.error("--full-cohort-sensitivity requires --compare-protocols")
     torch.set_num_threads(args.threads)
-    data = synthetic() if args.synthetic else load_support2(args.root, args.cache_dir)
+    if args.synthetic:
+        experiments = [("synthetic", "full", synthetic())]
+    else:
+        dcm_data = load_support2(args.root, args.cache_dir)
+        experiments = [("dcm", "full", dcm_data)]
+        if args.compare_protocols:
+            deepsurv_data = load_support2(
+                args.root, args.cache_dir, protocol="deepsurv"
+            )
+            experiments = prepare_protocol_comparison(
+                dcm_data, deepsurv_data, args.full_cohort_sensitivity
+            )
     hidden = tuple(int(h) for h in args.hidden.split(",") if h)
-    groups = {
-        "overall": np.ones(len(data["t"]), bool),
-        "non-White": data["race"] != "white",
-        "White": data["race"] == "white",
-    }
-    results, fold_records, diagnostics = [], [], []
-    for points in (float(p) for p in args.train_censoring.split(",")):
-        for k in (int(c) for c in args.components.split(",")):
-            for interpolation in args.baseline_interpolation:
-                start = time.perf_counter()
-                training_folds = {}
-                config = {
-                    "K": k,
-                    "extra_censoring_pp": points,
-                    "baseline_interpolation": interpolation,
-                }
-                surv = cross_validate(
-                    data, k, hidden, args, points, interpolation, training_folds
-                )
-                for fold, details in training_folds.items():
-                    diagnostics.append(
-                        {
-                            **config,
-                            "fold": fold,
-                            **{
-                                key: value
-                                for key, value in details.items()
-                                if key != "train_mask"
-                            },
-                        }
-                    )
-                for name, subset in groups.items():
-                    metrics, records = evaluate(surv, data, subset, training_folds)
-                    fold_records.extend({**config, "group": name, **r} for r in records)
-                    results.append(
-                        {
-                            **config,
-                            "group": name,
-                            **metrics,
-                            "seconds": round(time.perf_counter() - start, 1),
-                        }
-                    )
-                    print(
-                        f"{interpolation} K={k} +{points:g}pp {name:9s} "
-                        + "  ".join(
-                            f"{m}={metrics[m]}"
-                            for m in ("ece@252", "ctd@252", "brier@252", "auc@252")
-                        ),
-                        flush=True,
-                    )
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    dataset_metadata = [
+        {
+            "protocol": protocol,
+            "cohort": cohort,
+            "cohort_size": len(data["t"]),
+            "feature_count": data["x"].shape[1],
+            "cohort_sha256": _patient_hash(data["patient_ids"]),
+        }
+        for protocol, cohort, data in experiments
+    ]
     root = Path(__file__).resolve().parents[1]
     import scipy
     import sksurv
@@ -594,6 +729,95 @@ def main() -> None:
     def git(*command: str) -> str:
         return subprocess.check_output(["git", *command], cwd=root, text=True).strip()
 
+    # Snapshot the executed sources before training, rather than at completion.
+    provenance = {
+        "git_head": git("rev-parse", "HEAD"),
+        "git_diff_sha256": hashlib.sha256(git("diff", "HEAD").encode()).hexdigest(),
+        "source_sha256": {
+            str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (
+                Path(__file__),
+                Path(dcm.__file__),
+                root / "pyhealth/tasks/survival_time_to_event.py",
+                root / "pyhealth/tasks/survival_time_to_event_support2_dcm.py",
+            )
+        },
+    }
+    results, fold_records, diagnostics = [], [], []
+    split_cache = {}
+    for (protocol, cohort, data), metadata in zip(experiments, dataset_metadata):
+        groups = {
+            "overall": np.ones(len(data["t"]), bool),
+            "non-White": data["race"] != "white",
+            "White": data["race"] == "white",
+        }
+        cohort_key = (cohort, metadata["cohort_sha256"])
+        if cohort_key not in split_cache:
+            split_cache[cohort_key] = _split_masks(data["folds"], args.folds)
+        for points in (float(p) for p in args.train_censoring.split(",")):
+            for k in (int(c) for c in args.components.split(",")):
+                for interpolation in args.baseline_interpolation:
+                    start = time.perf_counter()
+                    training_folds = {}
+                    config = {
+                        "protocol": protocol,
+                        "cohort": cohort,
+                        "seed": args.seed,
+                        "cohort_sha256": metadata["cohort_sha256"],
+                        "K": k,
+                        "extra_censoring_pp": points,
+                        "baseline_interpolation": interpolation,
+                    }
+                    print(
+                        f"starting {protocol}/{cohort}: {len(data['t'])} patients, "
+                        f"{data['x'].shape[1]} features",
+                        flush=True,
+                    )
+                    surv = cross_validate(
+                        data,
+                        k,
+                        hidden,
+                        args,
+                        points,
+                        interpolation,
+                        training_folds,
+                        splits=split_cache[cohort_key],
+                    )
+                    for fold, details in training_folds.items():
+                        diagnostics.append(
+                            {
+                                **config,
+                                "fold": fold,
+                                **{
+                                    key: value
+                                    for key, value in details.items()
+                                    if key != "train_mask"
+                                },
+                            }
+                        )
+                    for name, subset in groups.items():
+                        metrics, records = evaluate(surv, data, subset, training_folds)
+                        fold_records.extend(
+                            {**config, "group": name, **r} for r in records
+                        )
+                        results.append(
+                            {
+                                **config,
+                                "group": name,
+                                **metrics,
+                                "seconds": round(time.perf_counter() - start, 1),
+                            }
+                        )
+                        print(
+                            f"{protocol}/{cohort} {interpolation} K={k} +{points:g}pp {name:9s} "
+                            + "  ".join(
+                                f"{m}={metrics[m]}"
+                                for m in ("ece@252", "ctd@252", "brier@252", "auc@252")
+                            ),
+                            flush=True,
+                        )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
     artifacts = {
         output: results,
         output.with_name(output.stem + "_folds.json"): fold_records,
@@ -603,8 +827,23 @@ def main() -> None:
         output.with_name(output.stem + "_run.json"): {
             "config": vars(args),
             "partial_oof": args.folds < 5,
-            "cohort_size": len(data["t"]),
-            "feature_count": data["x"].shape[1],
+            "cohort_size": dataset_metadata[0]["cohort_size"]
+            if len(experiments) == 1
+            else None,
+            "feature_count": dataset_metadata[0]["feature_count"]
+            if len(experiments) == 1
+            else None,
+            "datasets": dataset_metadata,
+            "protocol_comparison": {
+                "matched": args.compare_protocols,
+                "source_cohort_sizes": (
+                    {"dcm": len(dcm_data["t"]), "deepsurv": len(deepsurv_data["t"])}
+                    if args.compare_protocols
+                    else None
+                ),
+                "interpretation": "matched results compare entire covariate/preprocessing protocols; full cohort is a separate sensitivity, not a causal feature or missingness effect",
+                "initialization": "same seed and hidden widths, but input dimensions and parameter counts differ",
+            },
             "horizons": HORIZONS,
             "fold_diagnostics": diagnostics,
             "python": sys.version,
@@ -615,14 +854,7 @@ def main() -> None:
             "numpy": np.__version__,
             "scipy": scipy.__version__,
             "scikit_survival": sksurv.__version__,
-            "git_head": git("rev-parse", "HEAD"),
-            "git_diff_sha256": hashlib.sha256(git("diff", "HEAD").encode()).hexdigest(),
-            "source_sha256": {
-                str(path.relative_to(root)): hashlib.sha256(
-                    path.read_bytes()
-                ).hexdigest()
-                for path in (Path(__file__), Path(dcm.__file__))
-            },
+            **provenance,
             "censoring_reference": "original outcomes of fitted training subgroup; validation excluded",
             "ece_aggregation": "aggregate ECE pools OOF; uncertainty summarizes per-fold ECE",
             "uncertainty": "sample SD (ddof=1) and descriptive SD/sqrt(n); no confidence interval",

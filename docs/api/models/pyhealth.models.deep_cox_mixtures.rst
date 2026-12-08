@@ -94,6 +94,30 @@ excluding validation, which corrects the earlier example's inclusion of
 validation patients. The estimators and calibration bin conventions are
 documented in the script; results are a partial reproduction of the paper.
 
+Optional existing-task comparison
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Add ``--compare-protocols`` to compare the existing 27-feature
+:class:`~pyhealth.tasks.SurvivalTimeToEventSupport2` task against the
+44-feature DCM task on their shared patients. Original numeric patient IDs
+determine the outer folds; both tasks reuse exactly the same train,
+validation and test patients. Durations remain in days. Each task retains
+its covariates and fixed categorical encoding, with imputation and scaling
+fit on training patients only. This evaluates DCM with both input protocols;
+it does not evaluate a DeepSurv model or isolate the effect of feature count.
+Equal seeds do not imply identical initial weights across input dimensions.
+
+Add ``--full-cohort-sensitivity`` to also evaluate the 44-feature task on
+all its patients. These results remain a separate cohort because both the
+training and evaluation populations change. Output rows and fold summaries
+include protocol, cohort, seed and a cohort fingerprint. Patient identifiers
+are used in memory for matching; only aggregate results and split hashes
+are saved. Run from the intended checkout, for example::
+
+    python -m examples.support2_survival_deep_cox_mixtures --root data/support2 \
+        --components 3 --baseline-interpolation linear pchip \
+        --compare-protocols --full-cohort-sensitivity
+
 Local interpolation ablation (five folds, seed 0)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -127,6 +151,47 @@ for PCHIP on the local CPU with one torch thread; dataset loading and metric
 evaluation are excluded. Aggregate artifacts also contain the 14/58-day and
 White/non-White subgroup results. Raw data, caches and local result files are
 not part of the contribution.
+
+Local matched protocol comparison (five folds, seed 0)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both existing tasks were evaluated on the same 8,873 patients using the K=3
+training settings above. Linear and PCHIP were fitted separately because
+their hazard derivatives affect EM training. At 252 days, higher Ctd and
+lower Brier are better:
+
+.. list-table:: Fold mean +/- sample SD (descriptive fold SE)
+   :header-rows: 1
+
+   * - Input protocol / interpolation
+     - IPCW Ctd
+     - IPCW Brier
+   * - 27 features / linear
+     - 0.59739 +/- 0.01055 (0.00472)
+     - 0.23258 +/- 0.00329 (0.00147)
+   * - 44 features / linear
+     - 0.67258 +/- 0.00844 (0.00377)
+     - 0.21339 +/- 0.00459 (0.00205)
+   * - 27 features / PCHIP
+     - 0.59189 +/- 0.01071 (0.00479)
+     - 0.23359 +/- 0.00308 (0.00138)
+   * - 44 features / PCHIP
+     - 0.66956 +/- 0.00301 (0.00135)
+     - 0.21436 +/- 0.00299 (0.00134)
+
+The 44-feature protocol had higher concordance and lower Brier in this fixed
+setup; these differences reflect the combined input protocols. This is one
+seed without protocol-specific hyperparameter tuning, and the fold SE is
+descriptive rather than a calibrated confidence interval. PCHIP did not show
+a consistent advantage over linear interpolation.
+
+Across the matched runs and separate 9,105-patient sensitivity, all 1,080
+fold metrics were valid, with five folds in each of 216 summaries. The full
+44-feature sensitivity reproduced all 72 earlier aggregate metrics exactly.
+Local aggregate artifacts include all horizons, subgroups, calibration
+metrics, paired 44-minus-27 fold differences and source/split fingerprints.
+The full comparison, including data loading and metric evaluation, took
+252.2 seconds on the local CPU with one torch thread.
 
 API
 ---
