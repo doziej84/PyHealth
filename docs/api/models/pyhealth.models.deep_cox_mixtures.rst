@@ -34,11 +34,22 @@ and restores the best weights and baselines. The generic
 :class:`~pyhealth.trainer.Trainer` is not used because the baselines have to be
 refit between gradient steps.
 
-Each group's cumulative baseline hazard is interpolated linearly between its
-own event times (a piecewise-constant hazard) and held constant after its last
-event time, so survival curves stay in [0, 1], never increase, and event
-densities in the E-step are nonnegative. The paper smooths the Breslow curve
-with a cubic spline instead.
+``baseline_interpolation="linear"`` preserves the default piecewise-linear
+cumulative baseline hazard. ``baseline_interpolation="pchip"`` uses SciPy's
+shape-preserving monotone cubic interpolation through the same Breslow knots.
+Both start at cumulative hazard zero at time zero and hold the last cumulative
+hazard constant beyond each group's final event; the hazard rate is zero
+strictly beyond that event. Empty/all-censored components have zero hazard,
+and a single event plus the origin gives a linear PCHIP segment. Survival
+stays in [0, 1] and never increases. This is not the paper's spline smoothing.
+
+PCHIP's derivative supplies the hazard in the E-step and validation likelihood,
+so it can change responsibilities, training and early stopping. Its derivative
+can be zero at flat segments or endpoints; the existing per-component
+likelihood floor of 1e-10 still applies. Train each option separately for an
+ablation. Checkpoints save the option and baseline tensors, rebuilding derived
+cubic coefficients after restore. Loading an older checkpoint without the
+option selects linear interpolation even in a model constructed with PCHIP.
 
 Inputs and outputs
 ------------------
@@ -64,8 +75,58 @@ Example and ablation
 :class:`~pyhealth.tasks.SurvivalTimeToEventSupport2DCM`, trains DCM with the
 paper's settings, compares ``K = 1`` with mixtures of several sizes and
 reports calibration and discrimination at the paper's horizons. Use
-``--synthetic`` for a quick run without data. Setup, commands and measured
-results are documented in the script.
+``--synthetic`` for a quick run without data. Setup, commands and
+output schemas are documented in the script. To compare interpolation with
+matched splits and seeds on the primary 44-feature task, run
+``python -m examples.support2_survival_deep_cox_mixtures --root data/support2
+--components 3 --baseline-interpolation linear pchip``. Give ``--cache-dir``
+and ``--output`` paths in local storage outside Git.
+
+The aggregate list retains pooled out-of-fold ECE. Companion fold and
+uncertainty JSON files report mean fold ECE, IPCW Brier, horizon-truncated IPCW
+concordance and dynamic AUC separately for each configuration, horizon and
+demographic subgroup. Uncertainty includes the sample SD (ddof=1), descriptive
+SD/sqrt(n), and valid/invalid/missing fold counts. Undefined statistics are
+null, including SD/SE with fewer than two valid folds. Fold SE is not a patient
+bootstrap or an independent-fold confidence interval because training sets
+overlap. Censoring weights use fitted training patients in the same subgroup,
+excluding validation, which corrects the earlier example's inclusion of
+validation patients. The estimators and calibration bin conventions are
+documented in the script; results are a partial reproduction of the paper.
+
+Local interpolation ablation (five folds, seed 0)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A run on 9,105 SUPPORT2 patients and 44 features used K=3, hidden widths
+(100, 100), batch size 128, Adam at 1e-3, up to 50 epochs and validation-NLL
+patience 3. The options were trained separately with matching split hashes.
+At 252 days, all five folds were valid for every reported metric:
+
+.. list-table:: Fold mean +/- sample SD (descriptive fold SE)
+   :header-rows: 1
+
+   * - Metric
+     - Linear
+     - PCHIP
+   * - IPCW Ctd
+     - 0.67254 +/- 0.00734 (0.00328)
+     - 0.67176 +/- 0.00990 (0.00443)
+   * - IPCW Brier
+     - 0.21330 +/- 0.00383 (0.00171)
+     - 0.21247 +/- 0.00420 (0.00188)
+   * - Fold ECE
+     - 0.04375 +/- 0.00976 (0.00437)
+     - 0.04567 +/- 0.00705 (0.00315)
+
+Pooled ECE at 252 days was 0.01675 (linear) and 0.01945 (PCHIP). These are
+distinct from mean fold ECE. PCHIP had a slightly lower Brier score in this
+single seeded comparison, without a consistent improvement in calibration or
+concordance. This is descriptive evidence, not a significance claim. Training
+and inference across five folds took 36.5 seconds for linear and 43.8 seconds
+for PCHIP on the local CPU with one torch thread; dataset loading and metric
+evaluation are excluded. Aggregate artifacts also contain the 14/58-day and
+White/non-White subgroup results. Raw data, caches and local result files are
+not part of the contribution.
 
 API
 ---

@@ -190,11 +190,17 @@ class DeepCoxMixtures(BaseModel):
     is not used because the baselines must be refit between gradient steps.
 
     Baseline survival between event times: each group's cumulative baseline
-    hazard is interpolated linearly between its own distinct event times
+    hazard is interpolated linearly by default between its distinct event times
     (a piecewise-constant hazard), starting from 0 at time 0, and held
     constant after the group's last event time. This gives survival curves in
     [0, 1] that never increase and nonnegative event densities for the
-    E-step. The paper instead smooths the Breslow survival curve with a cubic
+    E-step. ``baseline_interpolation="pchip"`` instead uses monotone cubic
+    interpolation of cumulative hazard and its nonnegative derivative as the
+    hazard rate. This changes E-step responsibilities and validation NLL, so
+    compare the options by training each separately. Both options use the
+    origin (0, 0) and constant cumulative hazard after the last event (zero
+    hazard strictly beyond it). PCHIP is not the paper's spline smoothing.
+    The paper instead smooths the Breslow survival curve with a cubic
     spline, and the authors' later PyTorch release with a linear smoothing
     spline; neither is guaranteed monotone.
 
@@ -228,6 +234,10 @@ class DeepCoxMixtures(BaseModel):
             probabilities) once baselines are fitted. Optional. It is saved
             in ``state_dict``; loading a checkpoint keeps a grid given here
             and otherwise adopts the checkpoint's grid.
+        baseline_interpolation: ``"linear"`` (default) or monotone cubic
+            ``"pchip"`` cumulative baseline interpolation. Saved with baseline
+            knots in ``state_dict``; a checkpoint's option is restored, with
+            older checkpoints defaulting to ``"linear"``.
 
     Examples:
         >>> import torch
@@ -266,6 +276,7 @@ class DeepCoxMixtures(BaseModel):
         duration_key: str = "duration",
         event_key: str = "event",
         time_grid: Sequence[float] | Tensor | None = None,
+        baseline_interpolation: str = "linear",
     ) -> None:
         super().__init__(dataset)
         self.feature_key = feature_key
@@ -309,12 +320,15 @@ class DeepCoxMixtures(BaseModel):
             math.isfinite(log_risk_bound) and log_risk_bound > 0
         ):
             raise ValueError("log_risk_bound must be positive and finite, or None")
+        if baseline_interpolation not in ("linear", "pchip"):
+            raise ValueError("baseline_interpolation must be 'linear' or 'pchip'")
 
         self.input_dim = int(input_dim)
         self.num_components = int(num_components)
         self.hidden_dims = hidden_dims
         self.activation = activation
         self.log_risk_bound = log_risk_bound
+        self.baseline_interpolation = baseline_interpolation
 
         layers: list[nn.Module] = []
         width = input_dim
@@ -341,6 +355,9 @@ class DeepCoxMixtures(BaseModel):
         # +inf padding) and the cumulative hazard there, shape (K, M).
         self._knots: Tensor | None = None
         self._cumulative_hazard: Tensor | None = None
+        # Derived SciPy polynomial coefficients, evaluated in torch on the
+        # model's device. Rebuilt from knots after fit/restore, never serialized.
+        self._pchip_coefficients: Tensor | None = None
 
     # ------------------------------------------------------------------ utils
     @staticmethod
@@ -391,8 +408,8 @@ class DeepCoxMixtures(BaseModel):
             )
 
     # -------------------------------------------------------- baseline state
-    def get_extra_state(self) -> dict[str, Tensor | None]:
-        """Store baselines and ``time_grid`` in ``state_dict``.
+    def get_extra_state(self) -> dict[str, Any]:
+        """Store baselines, interpolation option and grid in ``state_dict``.
 
         Returns:
             The fitted baseline knots and cumulative hazards (``None`` before
@@ -402,9 +419,10 @@ class DeepCoxMixtures(BaseModel):
             "knots": self._knots,
             "cumulative_hazard": self._cumulative_hazard,
             "time_grid": self.time_grid,
+            "baseline_interpolation": self.baseline_interpolation,
         }
 
-    def set_extra_state(self, state: Mapping[str, Tensor | None]) -> None:
+    def set_extra_state(self, state: Mapping[str, Any]) -> None:
         """Restore baselines saved by :meth:`get_extra_state`.
 
         Args:
@@ -412,25 +430,34 @@ class DeepCoxMixtures(BaseModel):
 
         A ``time_grid`` given to the constructor is kept; a model built
         without one adopts the saved grid.
+        The saved interpolation option is restored; checkpoints predating
+        this option use linear interpolation, including when loaded into a
+        model constructed with ``baseline_interpolation="pchip"``.
 
         Raises:
             ValueError: If the saved baselines are incomplete, malformed, or
                 were fit for a different number of components.
         """
+        interpolation = state.get("baseline_interpolation", "linear")
+        if interpolation not in ("linear", "pchip"):
+            raise ValueError("Saved baseline_interpolation must be 'linear' or 'pchip'")
         knots, hazard = state.get("knots"), state.get("cumulative_hazard")
         if (knots is None) != (hazard is None):
             raise ValueError("Saved baseline state is incomplete")
         if knots is not None:
             knots = knots.to(device=self.device, dtype=torch.float64)
             hazard = hazard.to(device=self.device, dtype=torch.float64)
-            if knots.ndim != 2 or knots.shape != hazard.shape:
+            if knots.ndim != 2 or knots.shape != hazard.shape or knots.shape[1] < 2:
                 raise ValueError("Saved knots and cumulative hazards differ in shape")
             if knots.shape[0] != self.num_components:
                 raise ValueError(
                     f"Saved baselines have {knots.shape[0]} components, "
                     f"the model has {self.num_components}"
                 )
+        coefficients = self._build_pchip_coefficients(knots, hazard, interpolation)
         self._knots, self._cumulative_hazard = knots, hazard
+        self.baseline_interpolation = interpolation
+        self._pchip_coefficients = coefficients
         saved_grid = state.get("time_grid")
         if saved_grid is not None and saved_grid.numel() and not self.time_grid.numel():
             self.time_grid = saved_grid.to(self.device)
@@ -442,7 +469,49 @@ class DeepCoxMixtures(BaseModel):
             device = self._dummy_param.device
             self._knots = self._knots.to(device)
             self._cumulative_hazard = self._cumulative_hazard.to(device)
+            if self._pchip_coefficients is not None:
+                self._pchip_coefficients = self._pchip_coefficients.to(device)
         return module
+
+    @staticmethod
+    def _build_pchip_coefficients(
+        knots: Tensor | None, hazard: Tensor | None, interpolation: str
+    ) -> Tensor | None:
+        """Build cubic coefficients from finite knots, excluding +inf padding."""
+        if knots is None or interpolation == "linear":
+            return None
+        from scipy.interpolate import PchipInterpolator
+
+        coefficients = knots.new_zeros((*knots.shape, 4))
+        for k in range(len(knots)):
+            finite = torch.isfinite(knots[k])
+            t, h = knots[k, finite], hazard[k, finite]
+            if (
+                not len(t)
+                or len(t) == knots.shape[1]
+                or t[0] != 0
+                or h[0] != 0
+                or not torch.isfinite(hazard[k]).all()
+                or (hazard[k] < 0).any()
+                or (t[1:] <= t[:-1]).any()
+                or (h[1:] < h[:-1]).any()
+                or not finite[: len(t)].all()
+                or not torch.isposinf(knots[k, len(t) :]).all()
+                or (hazard[k, len(t) :] != h[-1]).any()
+            ):
+                raise ValueError(
+                    "PCHIP requires increasing times and finite monotone hazards"
+                )
+            if len(t) > 1:
+                curve = PchipInterpolator(
+                    t.detach().cpu().numpy(),
+                    h.detach().cpu().numpy(),
+                    extrapolate=False,
+                )
+                coefficients[k, : len(t) - 1] = torch.as_tensor(
+                    curve.c.T, dtype=knots.dtype, device=knots.device
+                )
+        return coefficients
 
     def _baseline_at(self, times: Tensor) -> tuple[Tensor, Tensor]:
         """Interpolated cumulative baseline hazard and hazard rate.
@@ -465,6 +534,18 @@ class DeepCoxMixtures(BaseModel):
         slope = torch.where(inside, (h_hi - h_lo) / width, torch.zeros_like(t_lo))
         fraction = ((query - t_lo) / width).clamp(0.0, 1.0)
         value = torch.where(inside, h_lo + fraction * (h_hi - h_lo), h_lo)
+        if self.baseline_interpolation == "pchip":
+            coefficients = self._pchip_coefficients.gather(
+                1, lower.unsqueeze(-1).expand(-1, -1, 4)
+            )
+            a, b, c, d = coefficients.unbind(-1)
+            delta = fraction * width
+            cubic = ((a * delta + b) * delta + c) * delta + d
+            derivative = (3 * a * delta + 2 * b) * delta + c
+            # PCHIP is monotone; these bounds only remove roundoff at flat
+            # intervals/endpoints. No cubic is extrapolated beyond its knots.
+            value = torch.where(inside, cubic.clamp(min=h_lo, max=h_hi), h_lo)
+            slope = torch.where(inside, derivative.clamp_min(0.0), 0.0)
         return value.T, slope.T
 
     def _set_baselines(self, curves: list[tuple[Tensor, Tensor]]) -> None:
@@ -483,7 +564,11 @@ class DeepCoxMixtures(BaseModel):
             knots[k, 1 : m + 1] = times
             hazard[k, 1 : m + 1] = cumulative
             hazard[k, m + 1 :] = cumulative[-1] if m else 0.0
+        coefficients = self._build_pchip_coefficients(
+            knots, hazard, self.baseline_interpolation
+        )
         self._knots, self._cumulative_hazard = knots, hazard
+        self._pchip_coefficients = coefficients
 
     # ------------------------------------------------------------- EM pieces
     def _component_log_likelihood(
@@ -833,6 +918,7 @@ class DeepCoxMixtures(BaseModel):
             self.parameters(), lr=learning_rate, weight_decay=weight_decay
         )
         self._knots = self._cumulative_hazard = None
+        self._pchip_coefficients = None
         history: dict[str, list[float]] = {"train_loss": []}
         if validation is not None:
             history["val_nll"] = []

@@ -13,8 +13,8 @@ features) -> mean imputation and standardization fit on training patients ->
 metrics: KM-adjusted expected calibration error (ECE, 20 equal-frequency bins,
 out-of-fold predictions pooled), IPCW Brier score, IPCW time-dependent
 concordance (Ctd, truncated at the horizon) and cumulative/dynamic AUC, the
-last three averaged over folds with censoring weights from each fold's
-training patients.
+last three averaged over valid folds with censoring weights from fitted
+training patients in the same subgroup (validation patients excluded).
 
 Protocol: the paper's 5 outer folds (row order, ``fold = (sno - 1) % 5``); in
 each, a random 15% of the training patients is used for early stopping. The
@@ -49,40 +49,48 @@ https://archive.ics.uci.edu/dataset/880/support2 calls it ``id``)::
     python examples/support2_survival_deep_cox_mixtures.py --root data/support2 \
         --components 1,3 --train-censoring 0,10,20,30
 
-Measured results (SUPPORT2, 5 folds, seed 0, CPU, about 1-2 minutes per run)
-----------------------------------------------------------------------------
-K ablation (no extra censoring), all patients | non-White:
+Interpolation ablation and uncertainty
+-------------------------------------
+Train linear and PCHIP separately with ``--components 3
+--baseline-interpolation linear pchip``: their hazard rates affect the E-step
+and early stopping. Patient folds, validation splits, seeds and settings match.
+Use ``python -m examples.support2_survival_deep_cox_mixtures`` from the intended
+checkout to avoid importing another editable installation. Give ``--cache-dir``
+and ``--output`` paths in controlled local storage outside Git.
 
-    K   ECE@252  Ctd@252  Brier@252  Ctd@58 | ECE@252  Ctd@252
-    1   0.0173   0.6646   0.2146     0.6665 | 0.0419   0.6887
-    2   0.0214   0.6717   0.2131     0.7053 | 0.0519   0.6990
-    3   0.0142   0.6703   0.2129     0.7041 | 0.0400   0.6915
-    6   0.0151   0.6733   0.2124     0.7063 | 0.0376   0.6977
+Use ``--folds 1 --epochs 1`` for a smoke test, not research evidence. Unrun
+folds remain NaN in memory and are excluded from pooled scoring. The original
+aggregate JSON list is retained with an added ``baseline_interpolation`` field
+and a White subgroup. Companion ``*_folds.json`` stores individual metrics,
+``*_uncertainty.json`` stores mean, sample SD (ddof=1), descriptive SD/sqrt(n)
+and valid/invalid/missing fold counts; ``*_run.json`` records configuration,
+runtime, split hashes, versions, source hashes and likelihood-floor counts.
+Only aggregate outputs are saved; no patient-level predictions or identifiers.
+Invalid metrics are JSON null with reasons; SD/SE are null with fewer than two
+valid folds. Summaries never pool horizons or subgroups. CV training sets
+overlap, so fold SE is not an independent-fold confidence interval or bootstrap.
 
-Extra training censoring (one censoring draw), all patients:
-
-    +pp  K=1 ECE@252  K=3 ECE@252  K=1 Brier@252  K=3 Brier@252
-      0  0.0173       0.0142       0.2146         0.2129
-     10  0.0201       0.0123       0.2136         0.2130
-     20  0.0182       0.0175       0.2144         0.2130
-     30  0.0192       0.0159       0.2171         0.2144
-
-Findings: mixtures (K >= 2) discriminate better than the single-component
-neural Cox model, most clearly at 58 days (Ctd 0.667 -> 0.704-0.706) and less
-at 252 days (0.665 -> 0.670-0.673), with a slightly lower Brier score.
-Calibration differences between K values are small and not consistent across
-K (ECE@252 0.014-0.021), so this run does not show that more components
-improve calibration. With extra training censoring, K = 3 kept an ECE@252
-no higher than K = 1 at every level in this single draw. The synthetic run
-(two groups with crossing curves) shows the expected calibration gain of
-K >= 2 (ECE@252 0.056 for K = 1 vs 0.029-0.033).
+Pooled ECE is distinct from mean fold ECE. This example retains its original
+KM calibration bins (inclusive boundaries, which may overlap at ties), IPCW
+Brier, horizon-truncated IPCW concordance using risk ``1-S(h)``, and dynamic
+AUC; these do not establish an exact replication of the paper. Empty ECE bins
+now contribute zero rather than NaN. IPCW excludes test follow-up beyond the
+training subgroup's maximum and reports exclusions. Unlike the earlier
+example, censoring estimation excludes validation; original training outcomes
+are used to match the unchanged test censoring regime in extra-censoring runs.
+Historical result tables were removed because that correction changes scores.
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
+import subprocess
+import sys
 import time
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -90,13 +98,22 @@ import torch
 from pyhealth.models import DeepCoxMixtures
 
 HORIZONS = (14.0, 58.0, 252.0)
+SUMMARY_KEYS = (
+    "K",
+    "baseline_interpolation",
+    "extra_censoring_pp",
+    "group",
+    "horizon",
+    "metric",
+)
 
 
-def load_support2(root: str) -> dict[str, np.ndarray]:
+def load_support2(root: str, cache_dir: str | None = None) -> dict[str, np.ndarray]:
     """Load SUPPORT2 through PyHealth's dataset and the DCM-protocol task.
 
     Args:
         root: Folder containing ``support2.csv``.
+        cache_dir: Controlled local storage for processed task data.
 
     Returns:
         Raw features (NaN where missing), durations, events, race and the
@@ -105,7 +122,7 @@ def load_support2(root: str) -> dict[str, np.ndarray]:
     from pyhealth.datasets import Support2Dataset
     from pyhealth.tasks import SurvivalTimeToEventSupport2DCM
 
-    dataset = Support2Dataset(root=root, tables=["support2"])
+    dataset = Support2Dataset(root=root, tables=["support2"], cache_dir=cache_dir)
     samples = dataset.set_task(SurvivalTimeToEventSupport2DCM(), num_workers=1)
     rows = sorted(
         (samples[i] for i in range(len(samples))), key=lambda s: int(s["patient_id"])
@@ -216,22 +233,36 @@ def ece(
     total = 0.0
     for lo, hi in itertools.pairwise(edges):
         member = (surv >= lo) & (surv <= hi)
+        if not member.any():
+            continue  # empty quantile intervals contribute zero, not 0 * NaN
         total += member.mean() * abs(
             surv[member].mean() - km_survival(t[member], e[member], horizon)
         )
     return float(total)
 
 
-def evaluate(surv: np.ndarray, data: dict, subset: np.ndarray) -> dict:
+def evaluate(
+    surv: np.ndarray,
+    data: dict,
+    subset: np.ndarray,
+    training_folds: dict[int, dict],
+) -> tuple[dict, list[dict]]:
     """Paper-protocol metrics for out-of-fold predictions on a subset.
 
     Args:
         surv: Out-of-fold survival at ``HORIZONS``, shape ``(n, 3)``.
         data: Output of :func:`load_support2`.
         subset: Boolean mask of the patients to score.
+        training_folds: Fitted training masks and diagnostics from cross_validate.
 
     Returns:
-        ``{"ece@252": ..., "ctd@252": ..., ...}`` for every horizon.
+        Aggregate metric fields and individual fold metric records. Aggregate
+        ECE pools available out-of-fold predictions; other aggregates are
+        unweighted valid-fold means. IPCW uses original outcomes of fitted
+        training patients in the same demographic subset, excluding validation.
+        Original censoring labels match the test regime even when extra
+        censoring is added to model fitting. This differs from the earlier
+        example, which included validation patients in censoring estimation.
     """
     from sksurv.metrics import (
         brier_score,
@@ -241,26 +272,139 @@ def evaluate(surv: np.ndarray, data: dict, subset: np.ndarray) -> dict:
     from sksurv.util import Surv
 
     t, e, folds = data["t"], data["e"], data["folds"]
-    out = {}
+    out, records = {}, []
+    scored = subset & np.isin(folds, list(training_folds))
     for j, h in enumerate(HORIZONS):
         name = f"@{h:g}"
-        out["ece" + name] = ece(surv[subset, j], t[subset], e[subset], h)
+        pooled = surv[scored, j]
+        out["ece" + name] = (
+            ece(pooled, t[scored], e[scored], h)
+            if len(pooled) and np.isfinite(pooled).all()
+            else None
+        )
+        if out["ece" + name] is not None and not math.isfinite(out["ece" + name]):
+            out["ece" + name] = None
         scores = {"brier": [], "ctd": [], "auc": []}
-        for f in np.unique(folds[subset]):
-            train = (folds != f) & subset
-            test = (folds == f) & subset & (t <= t[train].max())
-            y_tr = Surv.from_arrays(e[train].astype(bool), t[train])
-            y_te = Surv.from_arrays(e[test].astype(bool), t[test])
+        for f, details in training_folds.items():
+            train = details["train_mask"] & subset
+            raw_test = (folds == f) & subset
+            test = raw_test & (t <= t[train].max()) if train.any() else raw_test & False
+            y_tr = (
+                Surv.from_arrays(e[train].astype(bool), t[train])
+                if train.any()
+                else None
+            )
+            y_te = (
+                Surv.from_arrays(e[test].astype(bool), t[test]) if test.any() else None
+            )
             s = surv[test, j]
-            scores["brier"].append(brier_score(y_tr, y_te, s, h)[1][0])
-            scores["ctd"].append(concordance_index_ipcw(y_tr, y_te, 1 - s, tau=h)[0])
-            scores["auc"].append(cumulative_dynamic_auc(y_tr, y_te, 1 - s, [h])[0][0])
-        out.update({k + name: float(np.mean(v)) for k, v in scores.items()})
-    return out
+            # ECE uses the entire held-out subgroup; IPCW retains the existing
+            # restriction to follow-up supported by the training population.
+            for metric in ("ece", "brier", "ctd", "auc"):
+                value, reason = None, None
+                metric_test = raw_test if metric == "ece" else test
+                if not metric_test.any() or (metric != "ece" and not train.any()):
+                    reason = "empty test or training subgroup"
+                elif not np.isfinite(surv[metric_test, j]).all():
+                    reason = "nonfinite survival predictions"
+                else:
+                    try:
+                        if metric == "ece":
+                            value = ece(surv[raw_test, j], t[raw_test], e[raw_test], h)
+                        elif metric == "brier":
+                            value = float(brier_score(y_tr, y_te, s, h)[1][0])
+                        elif metric == "ctd":
+                            value = float(
+                                concordance_index_ipcw(y_tr, y_te, 1 - s, tau=h)[0]
+                            )
+                        else:
+                            value = float(
+                                cumulative_dynamic_auc(y_tr, y_te, 1 - s, [h])[0][0]
+                            )
+                    except ValueError as exc:
+                        # scikit-survival raises ValueError for unavailable
+                        # censoring support, comparable pairs or cases/controls.
+                        reason = str(exc)
+                    if value is not None and not math.isfinite(value):
+                        value, reason = None, "nonfinite metric"
+                records.append(
+                    {
+                        "fold": int(f),
+                        "horizon": h,
+                        "metric": metric,
+                        "value": value,
+                        "invalid_reason": reason,
+                        "n_test": int(metric_test.sum()),
+                        "n_excluded": int(raw_test.sum() - metric_test.sum()),
+                        "n_censoring_train": int(train.sum()),
+                    }
+                )
+                if metric in scores and value is not None:
+                    scores[metric].append(value)
+        out.update(
+            {k + name: float(np.mean(v)) if v else None for k, v in scores.items()}
+        )
+    return out, records
+
+
+def summarize_folds(records: list[dict], expected_folds: list[int]) -> list[dict]:
+    """Unweighted fold means, sample SD and descriptive SE, grouped separately.
+
+    Args:
+        records: Long-form fold metrics with SUMMARY_KEYS, fold and value.
+            None, NaN and infinity count as invalid, never as zero.
+        expected_folds: Requested fold IDs; absent records count as missing.
+
+    Returns:
+        One row per configuration, subgroup, horizon and metric. ``n_folds``
+        counts finite values. SD/SE are None for n < 2 and mean is None for
+        n = 0. ``n_folds + n_invalid_folds + n_missing_folds`` equals the
+        requested count. SE = sample SD / sqrt(n) is descriptive: overlapping
+        CV training sets preclude an independent-fold confidence interval.
+
+    Raises:
+        ValueError: For duplicate or unrequested folds.
+    """
+    expected = set(expected_folds)
+    if not expected or len(expected) != len(expected_folds):
+        raise ValueError("expected_folds must be nonempty and unique")
+    grouped: dict[tuple, dict[int, Any]] = {}
+    for record in records:
+        key = tuple(record[name] for name in SUMMARY_KEYS)
+        folds = grouped.setdefault(key, {})
+        fold = record["fold"]
+        if fold not in expected or fold in folds:
+            raise ValueError("duplicate or unrequested fold")
+        folds[fold] = record["value"]
+    summary = []
+    for key, folds in grouped.items():
+        values = np.array([v for v in folds.values() if v is not None], dtype=float)
+        values = values[np.isfinite(values)]
+        n = len(values)
+        std = float(values.std(ddof=1)) if n >= 2 else None
+        summary.append(
+            {
+                **dict(zip(SUMMARY_KEYS, key)),
+                "n_folds": n,
+                "n_total_folds": len(expected),
+                "n_invalid_folds": len(folds) - n,
+                "n_missing_folds": len(expected - folds.keys()),
+                "mean": float(values.mean()) if n else None,
+                "std": std,
+                "fold_se": std / math.sqrt(n) if n >= 2 else None,
+            }
+        )
+    return summary
 
 
 def cross_validate(
-    data: dict, k: int, hidden: tuple[int, ...], args, censoring_points: float
+    data: dict,
+    k: int,
+    hidden: tuple[int, ...],
+    args,
+    censoring_points: float,
+    baseline_interpolation: str = "linear",
+    training_folds: dict[int, dict] | None = None,
 ) -> np.ndarray:
     """Out-of-fold survival predictions of one configuration.
 
@@ -270,13 +414,17 @@ def cross_validate(
         hidden: Encoder hidden layer widths.
         args: Parsed command-line arguments.
         censoring_points: Extra training censoring (percentage points).
+        baseline_interpolation: Cumulative hazard interpolation to train.
+        training_folds: Optional dictionary filled with training masks and
+            aggregate diagnostics. Masks stay in memory and are not exported.
 
     Returns:
         Survival at ``HORIZONS`` for every patient, shape ``(n, 3)``.
     """
     n = len(data["t"])
-    surv = np.zeros((n, len(HORIZONS)))
+    surv = np.full((n, len(HORIZONS)), np.nan)
     for f in range(args.folds):
+        start = time.perf_counter()
         outer = np.flatnonzero(data["folds"] != f)
         rng = np.random.default_rng(10_000 + f)
         val = np.zeros(n, bool)
@@ -292,9 +440,13 @@ def cross_validate(
         )
         torch.manual_seed(args.seed)
         model = DeepCoxMixtures(
-            None, input_dim=x.shape[1], num_components=k, hidden_dims=hidden
+            None,
+            input_dim=x.shape[1],
+            num_components=k,
+            hidden_dims=hidden,
+            baseline_interpolation=baseline_interpolation,
         )
-        model.fit(
+        history = model.fit(
             (x[train], t_tr, e_tr),
             (x[val], data["t"][val], data["e"][val]),
             epochs=args.epochs,
@@ -304,12 +456,45 @@ def cross_validate(
             seed=args.seed,
         )
         surv[test] = model.predict_survival(torch.from_numpy(x[test]), HORIZONS).numpy()
+        if training_folds is not None:
+            # Likelihood-floor use is relevant when a PCHIP endpoint derivative
+            # is zero. Count component-event pairs, not patient-level outputs.
+            with torch.no_grad():
+                _, risk = model._network(model._features(x[train]))
+                cumulative, rate = model._baseline_at(torch.as_tensor(t_tr))
+                log_density = (
+                    risk.double() + rate.log() - cumulative * risk.double().exp()
+                )
+                observed = (
+                    torch.as_tensor(e_tr).bool().unsqueeze(1).expand_as(log_density)
+                )
+                floored = observed & (log_density < math.log(1e-10))
+            training_folds[f] = {
+                "train_mask": train,
+                "seconds": time.perf_counter() - start,
+                "epochs": len(history["train_loss"]),
+                "n_train": int(train.sum()),
+                "n_validation": int(val.sum()),
+                "n_test": int(test.sum()),
+                "split_sha256": {
+                    name: hashlib.sha256(np.packbits(mask).tobytes()).hexdigest()
+                    for name, mask in (
+                        ("train", train),
+                        ("validation", val),
+                        ("test", test),
+                    )
+                },
+                "event_component_pairs": int(observed.sum()),
+                "floored_event_component_pairs": int(floored.sum()),
+            }
+        print(f"{baseline_interpolation} K={k} fold={f} complete", flush=True)
     return surv
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--root", help="folder with support2.csv")
+    parser.add_argument("--cache-dir", help="local storage for processed SUPPORT2 data")
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--components", default="1,2,3,6")
     parser.add_argument("--hidden", default="100,100")
@@ -326,41 +511,126 @@ def main() -> None:
     )
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--baseline-interpolation",
+        nargs="+",
+        choices=("linear", "pchip"),
+        default=["linear"],
+        help="train each option with matched splits and seeds",
+    )
+    parser.add_argument("--threads", type=int, default=1, help="CPU threads for torch")
     parser.add_argument("--output", default="dcm_support2_results.json")
     args = parser.parse_args()
     if not args.synthetic and not args.root:
         parser.error("pass --root DIR or --synthetic")
-    data = synthetic() if args.synthetic else load_support2(args.root)
+    if not 1 <= args.folds <= 5:
+        parser.error("--folds must be between 1 and 5")
+    if args.threads < 1:
+        parser.error("--threads must be positive")
+    if len(set(args.baseline_interpolation)) != len(args.baseline_interpolation):
+        parser.error("interpolation options must be unique")
+    torch.set_num_threads(args.threads)
+    data = synthetic() if args.synthetic else load_support2(args.root, args.cache_dir)
     hidden = tuple(int(h) for h in args.hidden.split(",") if h)
-    scored = np.isin(data["folds"], np.arange(args.folds))
-    groups = {"overall": scored, "non-White": scored & (data["race"] != "white")}
-    results = []
+    groups = {
+        "overall": np.ones(len(data["t"]), bool),
+        "non-White": data["race"] != "white",
+        "White": data["race"] == "white",
+    }
+    results, fold_records, diagnostics = [], [], []
     for points in (float(p) for p in args.train_censoring.split(",")):
         for k in (int(c) for c in args.components.split(",")):
-            start = time.time()
-            surv = cross_validate(data, k, hidden, args, points)
-            for name, subset in groups.items():
-                metrics = evaluate(surv, data, subset)
-                results.append(
-                    {
-                        "K": k,
-                        "extra_censoring_pp": points,
-                        "group": name,
-                        **metrics,
-                        "seconds": round(time.time() - start, 1),
-                    }
+            for interpolation in args.baseline_interpolation:
+                start = time.perf_counter()
+                training_folds = {}
+                config = {
+                    "K": k,
+                    "extra_censoring_pp": points,
+                    "baseline_interpolation": interpolation,
+                }
+                surv = cross_validate(
+                    data, k, hidden, args, points, interpolation, training_folds
                 )
-                print(
-                    f"K={k} +{points:g}pp {name:9s} "
-                    + "  ".join(
-                        f"{m}={metrics[m]:.4f}"
-                        for m in ("ece@252", "ctd@252", "brier@252", "auc@252")
+                for fold, details in training_folds.items():
+                    diagnostics.append(
+                        {
+                            **config,
+                            "fold": fold,
+                            **{
+                                key: value
+                                for key, value in details.items()
+                                if key != "train_mask"
+                            },
+                        }
                     )
-                )
-    with open(args.output, "w") as stream:
-        json.dump(results, stream, indent=1)
-    print(f"wrote {args.output}")
-    assert all(math.isfinite(r["ece@252"]) for r in results)
+                for name, subset in groups.items():
+                    metrics, records = evaluate(surv, data, subset, training_folds)
+                    fold_records.extend({**config, "group": name, **r} for r in records)
+                    results.append(
+                        {
+                            **config,
+                            "group": name,
+                            **metrics,
+                            "seconds": round(time.perf_counter() - start, 1),
+                        }
+                    )
+                    print(
+                        f"{interpolation} K={k} +{points:g}pp {name:9s} "
+                        + "  ".join(
+                            f"{m}={metrics[m]}"
+                            for m in ("ece@252", "ctd@252", "brier@252", "auc@252")
+                        ),
+                        flush=True,
+                    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[1]
+    import scipy
+    import sksurv
+
+    import pyhealth
+    import pyhealth.models.deep_cox_mixtures as dcm
+
+    def git(*command: str) -> str:
+        return subprocess.check_output(["git", *command], cwd=root, text=True).strip()
+
+    artifacts = {
+        output: results,
+        output.with_name(output.stem + "_folds.json"): fold_records,
+        output.with_name(output.stem + "_uncertainty.json"): summarize_folds(
+            fold_records, list(range(args.folds))
+        ),
+        output.with_name(output.stem + "_run.json"): {
+            "config": vars(args),
+            "partial_oof": args.folds < 5,
+            "cohort_size": len(data["t"]),
+            "feature_count": data["x"].shape[1],
+            "horizons": HORIZONS,
+            "fold_diagnostics": diagnostics,
+            "python": sys.version,
+            "executable": sys.executable,
+            "pyhealth_file": pyhealth.__file__,
+            "dcm_file": dcm.__file__,
+            "torch": torch.__version__,
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "scikit_survival": sksurv.__version__,
+            "git_head": git("rev-parse", "HEAD"),
+            "git_diff_sha256": hashlib.sha256(git("diff", "HEAD").encode()).hexdigest(),
+            "source_sha256": {
+                str(path.relative_to(root)): hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+                for path in (Path(__file__), Path(dcm.__file__))
+            },
+            "censoring_reference": "original outcomes of fitted training subgroup; validation excluded",
+            "ece_aggregation": "aggregate ECE pools OOF; uncertainty summarizes per-fold ECE",
+            "uncertainty": "sample SD (ddof=1) and descriptive SD/sqrt(n); no confidence interval",
+        },
+    }
+    for path, content in artifacts.items():
+        path.write_text(json.dumps(content, indent=1, allow_nan=False) + "\n")
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":
